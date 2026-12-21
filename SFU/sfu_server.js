@@ -17,9 +17,12 @@ if (!config.retrySubscribeDelaySecs) {
 // mediasoup smallest first, recognising them by the rid simulcast0. Either way, the
 // frontend's quality index, where 0 is the largest layer, is mapped onto mediasoup's index. See #1191.
 //
-// Pixel Streaming 2 encodings are only reordered when the streamer offers RTX (stock UE 5.8.3 leaves
-// it out of its offer to the SFU). Without RTX, reordering has been reported to make consumers stall
-// at 4K, so the streamer's order is kept.
+// Stock UE 5.8.3 leaves RTX out of its offer to the SFU. Epic only reorders Pixel Streaming 2 encodings
+// when RTX is offered, because reordering without it has been reported to make consumers stall at 4K.
+// Without a reorder, the player's High (index 0, the largest layer) is the ceiling mediasoup works
+// down from, so a viewer that cannot carry the largest layer gets no video instead of a smaller one.
+// RTS streams 1080p, so we reorder without RTX too. Set SFU_REORDER_WITHOUT_RTX=0 to restore Epic's gate.
+const reorderWithoutRtx = !(typeof process !== 'undefined' && process.env && process.env.SFU_REORDER_WITHOUT_RTX === '0');
 const smallestFirstProducers = new Set();
 
 function orderSimulcastEncodings(transport) {
@@ -33,12 +36,13 @@ function orderSimulcastEncodings(transport) {
             const hasRtx = rtpParameters.codecs.some((codec) => /\/rtx$/i.test(codec.mimeType));
             if (!largestFirst) {
                 smallestFirst = true;
-            } else if (hasRtx) {
+            } else if (hasRtx || reorderWithoutRtx) {
                 rtpParameters.encodings = [...encodings].reverse();
                 smallestFirst = true;
                 console.log(
-                    'Simulcast layers given to mediasoup smallest first: %s',
-                    rtpParameters.encodings.map((encoding) => encoding.rid).join(', ')
+                    'Simulcast layers given to mediasoup smallest first: %s%s',
+                    rtpParameters.encodings.map((encoding) => encoding.rid).join(', '),
+                    hasRtx ? '' : ' (the streamer offered no RTX)'
                 );
             } else {
                 console.warn(

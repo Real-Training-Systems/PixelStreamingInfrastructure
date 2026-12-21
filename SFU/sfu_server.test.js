@@ -100,3 +100,74 @@ test('late answer failure cannot disconnect a replacement peer', async () => {
     assert.equal(api.peers.get('viewer'), replacement);
     assert.equal(sent.filter(m => m.type === 'disconnectPlayer').length, 0);
 });
+
+// Layer order: Pixel Streaming 2 offers simulcast0 (largest) first.
+function orderFixture(env = {}) {
+    const logs = [];
+    const warnings = [];
+    const context = {
+        process: { env },
+        console: { log: (...args) => logs.push(args), warn: (...args) => warnings.push(args), error() {} },
+        require(name) {
+            if (name === './config') return { mediasoup: { webRtcTransport: {} } };
+            if (name === 'ws') return { OPEN: 1 };
+            return {};
+        }
+    };
+    vm.createContext(context);
+    const source = fs.readFileSync(path.join(__dirname, 'sfu_server.js'), 'utf8').replace(/main\(\);\s*$/, '');
+    vm.runInContext(source + `\nthis.api = { orderSimulcastEncodings, toMediasoupSpatialLayer, smallestFirstProducers,
+        setStreamer(value) { streamer = value; } };`, context);
+    return { api: context.api, logs, warnings };
+}
+
+async function produceOffer(fixtureApi, rids, codecs) {
+    let produced;
+    const transport = { async produce(options) {
+        produced = options;
+        return { id: 'video', observer: { once() {} } };
+    } };
+    fixtureApi.orderSimulcastEncodings(transport);
+    await transport.produce({ kind: 'video', rtpParameters: { codecs, encodings: rids.map((rid) => ({ rid })) } });
+    return Array.from(produced.rtpParameters.encodings, (encoding) => encoding.rid);
+}
+
+const h264Only = [{ mimeType: 'video/H264' }];
+const h264WithRtx = [{ mimeType: 'video/H264' }, { mimeType: 'video/rtx' }];
+const ps2Offer = ['simulcast0', 'simulcast1', 'simulcast2'];
+
+test('a Pixel Streaming 2 offer without RTX is given to mediasoup smallest first', async () => {
+    const { api, logs, warnings } = orderFixture();
+    assert.deepEqual(await produceOffer(api, ps2Offer, h264Only), ['simulcast2', 'simulcast1', 'simulcast0']);
+    assert.equal(warnings.length, 0);
+    assert.match(logs[0].join(' '), /given to mediasoup smallest first/);
+    assert.ok(api.smallestFirstProducers.has('video'));
+});
+
+test('a Pixel Streaming 2 offer with RTX is reordered as before', async () => {
+    const { api } = orderFixture();
+    assert.deepEqual(await produceOffer(api, ps2Offer, h264WithRtx), ['simulcast2', 'simulcast1', 'simulcast0']);
+});
+
+test('SFU_REORDER_WITHOUT_RTX=0 keeps the streamer order when RTX is missing', async () => {
+    const { api, warnings } = orderFixture({ SFU_REORDER_WITHOUT_RTX: '0' });
+    assert.deepEqual(await produceOffer(api, ps2Offer, h264Only), ps2Offer);
+    assert.match(warnings[0].join(' '), /kept largest first/);
+    assert.equal(api.smallestFirstProducers.has('video'), false);
+});
+
+test('an offer that is already smallest first is left alone', async () => {
+    const { api } = orderFixture();
+    const original = ['simulcast1', 'simulcast2'];
+    assert.deepEqual(await produceOffer(api, original, h264Only), original);
+});
+
+test('the player High (index 0) maps to the largest mediasoup layer after a reorder', async () => {
+    const { api } = orderFixture();
+    await produceOffer(api, ps2Offer, h264Only);
+    api.setStreamer({ producers: [{ id: 'video', rtpParameters: { encodings: [{}, {}, {}] } }] });
+    const consumer = { type: 'simulcast', producerId: 'video' };
+    assert.equal(api.toMediasoupSpatialLayer(consumer, 0), 2);
+    assert.equal(api.toMediasoupSpatialLayer(consumer, 1), 1);
+    assert.equal(api.toMediasoupSpatialLayer(consumer, 2), 0);
+});
